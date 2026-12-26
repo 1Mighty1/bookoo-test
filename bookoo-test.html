@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookoo shot test</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f0;--ink:#182220;--w:#a35a1f;--f:#1f6fb0;--p:#7a8582}
+@media(prefers-color-scheme:dark){:root{--bg:#141a19;--ink:#e8eeec;--w:#e39a5b;--f:#6db4ee;--p:#8d9995}}
+body{background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif;max-width:640px;margin:auto;padding:16px}
+.n{display:flex;justify-content:space-between;font-variant-numeric:tabular-nums;font-size:2.2rem;margin:16px 0}
+button{font:inherit;padding:12px 16px;margin:0 6px 8px 0}
+canvas{width:100%;height:320px}
+</style>
+<h1>Colombia Washed, soft landing</h1>
+<button id="connect">Connect scale</button><button id="tare" disabled>Tare</button><button id="save" disabled>Save CSV</button>
+<div id="status" role="status">Close the Bookoo app, then connect.</div>
+<div class="n"><span id="t">0.0 s</span><span id="g">0.0 g</span><span id="f">0.0 g/s</span></div>
+<canvas id="c"></canvas>
+<p><span style="color:var(--w)">Weight (0–50 g)</span>, <span style="color:var(--f)">flow (0–5 g/s)</span>, <span style="color:var(--p)">planned pressure, dashed (0–10 bar)</span></p>
+<script>
+const $ = id => document.getElementById(id);
+const profile = [[0,0],[2,3],[8,3],[11,8.5],[28,8.5],[33,6]]; // approximate shape
+let shot = [], cmd, lastMs = 0;
+
+function draw() {
+  const c = $('c'), r = devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  c.width = W*r; c.height = H*r;
+  const x = c.getContext('2d'), css = n => getComputedStyle(document.body).getPropertyValue(n);
+  x.scale(r, r);
+  const end = Math.max(40, shot.length ? shot[shot.length-1].s : 0);
+  const line = (pts, max, color, dash=[]) => {
+    x.beginPath(); x.setLineDash(dash); x.strokeStyle = css(color); x.lineWidth = 2;
+    pts.forEach(([s,v], i) => x[i ? 'lineTo' : 'moveTo'](s/end*W, H - Math.max(0, Math.min(v/max, 1))*(H-4) - 2));
+    x.stroke();
+  };
+  line(profile, 10, '--p', [6,5]);
+  line(shot.map(p => [p.s, p.g]), 50, '--w');
+  line(shot.map(p => [p.s, p.f]), 5, '--f');
+}
+
+function onPacket(e) {
+  const v = e.target.value;
+  const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (b.length !== 20 || b[0] !== 0x03 || b[1] !== 0x0B) return;
+  if (b.reduce((a, n) => a ^ n, 0) !== 0) return; // XOR checksum
+  const u = (i, n) => b.slice(i, i+n).reduce((a, x) => a*256 + x, 0);
+  const sign = i => b[i] === 0x2D ? -1 : 1;
+  const ms = u(2,3), g = sign(6)*u(7,3)/100, f = sign(10)*u(11,2)/100;
+  $('t').textContent = (ms/1000).toFixed(1) + ' s';
+  $('g').textContent = g.toFixed(1) + ' g';
+  $('f').textContent = f.toFixed(1) + ' g/s';
+  $('status').textContent = 'Connected. Battery ' + b[13] + '%';
+  if (ms < lastMs) { shot = []; $('save').disabled = true; draw(); }
+  if (ms > lastMs) { shot.push({s: ms/1000, g, f}); $('save').disabled = false; draw(); }
+  lastMs = ms;
+}
+
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) { $('status').textContent = 'No Web Bluetooth here. Open this page over HTTPS in Chrome.'; return; }
+  try {
+    const device = await navigator.bluetooth.requestDevice({filters: [{namePrefix: 'BOOKOO'}], optionalServices: [0x0FFE]});
+    device.addEventListener('gattserverdisconnected', () => {
+      $('status').textContent = 'Scale disconnected. Connect again.'; $('tare').disabled = true;
+    });
+    $('status').textContent = 'Connecting…';
+    const service = await (await device.gatt.connect()).getPrimaryService(0x0FFE);
+    const data = await service.getCharacteristic(0xFF11);
+    cmd = await service.getCharacteristic(0xFF12);
+    data.addEventListener('characteristicvaluechanged', onPacket);
+    await data.startNotifications();
+    $('tare').disabled = false;
+    $('status').textContent = 'Connected. Waiting for data.';
+    await navigator.wakeLock?.request('screen').catch(() => {});
+  } catch (err) { $('status').textContent = 'Connection failed: ' + err.message; }
+};
+
+$('tare').onclick = () => cmd.writeValue(new Uint8Array([3,10,1,0,0,8]))
+  .catch(err => $('status').textContent = 'Tare failed: ' + err.message);
+
+$('save').onclick = () => {
+  const csv = 'seconds,grams,flow_g_s\n' + shot.map(p => [p.s, p.g, p.f].join(',')).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
+  a.download = 'shot.csv'; a.click();
+};
+draw();
+</script>
+</html>
